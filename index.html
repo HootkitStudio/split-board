@@ -2,6 +2,244 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
+    <meta name="sb-build" content="20261217-1" />
+    <script>
+      // 起動時・再開時バージョンチェック（自動更新）
+      // ビルド識別子の正は上の meta タグ（name="sb-build"）だけ。
+      // 公開時は再構築手順が meta の content を新しいビルド識別子へ
+      // 機械的に刻印する。このスクリプトは実行時に meta を読んで
+      // 自分のビルドとして使うため、他に更新する場所はない。
+      // チェックは起動直後に加え、再開時（pageshow で persisted が
+      // 真のとき、visibilitychange で表示状態に戻ったとき）にも
+      // 走る。iOS ホーム画面アプリは閉じて開き直しても読み込み直し
+      // にならず再開で戻ることが多く、その経路でも新版を検知する
+      // ため。ただし前回のチェック実行から60秒未満の再開では
+      // 走らせない（頻発防止。起動直後の実行も1回として数える）。
+      (function () {
+        var ATTEMPT_KEY = "sb-build-attempted";
+        var MAX_BYTES = 512 * 1024;
+        var TIMEOUT_MS = 5000;
+        var MIN_INTERVAL_MS = 60 * 1000;
+        var BUILD_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+        try {
+          // 最上位ウィンドウ以外（iframe 内など）と http/https 以外
+          // （file: 等）では実行しない。
+          if (window.top !== window.self) return;
+          if (location.protocol !== "http:" && location.protocol !== "https:") return;
+
+          // 取り直し後の URL に残る sbv クエリを取り除く。
+          var sbvParam = null;
+          try {
+            sbvParam = new URLSearchParams(location.search).get("sbv");
+            if (sbvParam !== null) {
+              history.replaceState(null, "", "./");
+            }
+          } catch (e) { /* 失敗しても起動は続ける */ }
+
+          if (typeof fetch !== "function") return;
+
+          // 自分のビルド識別子は meta タグから読む。meta が無い、
+          // 空、または想定外の値の場合はチェック自体を行わない。
+          var ownBuild = null;
+          try {
+            var meta = document.querySelector('meta[name="sb-build"]');
+            if (meta) ownBuild = (meta.getAttribute("content") || "").trim();
+          } catch (e) { ownBuild = null; }
+          if (!ownBuild || !BUILD_RE.test(ownBuild)) return;
+
+          function attrValue(tag, attrName) {
+            var re = new RegExp(
+              "(?:^|[\\s/])" + attrName + "\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s\"'=<>`]+))",
+              "i"
+            );
+            var m = re.exec(tag);
+            if (!m) return null;
+            if (m[1] !== undefined) return m[1];
+            if (m[2] !== undefined) return m[2];
+            return m[3];
+          }
+
+          // 属性順（name→content / content→name）のどちらでも読める。
+          function parseBuild(text) {
+            var metaRe = /<meta\b[^>]*>/gi;
+            var m;
+            while ((m = metaRe.exec(text)) !== null) {
+              var name = attrValue(m[0], "name");
+              if (name && name.toLowerCase() === "sb-build") {
+                var content = attrValue(m[0], "content");
+                if (content) return content.trim();
+              }
+            }
+            return null;
+          }
+
+          function isVisible(el) {
+            try {
+              if (!el) return false;
+              var style = window.getComputedStyle ? getComputedStyle(el) : null;
+              if (style && (style.display === "none" || style.visibility === "hidden")) {
+                return false;
+              }
+              var rects = el.getClientRects ? el.getClientRects() : null;
+              return !rects || rects.length > 0;
+            } catch (e) {
+              return true; // 判定できない場合は安全側に倒す
+            }
+          }
+
+          // 取り直しを実行する瞬間に、編集フォームやモーダル・シート・
+          // ダイアログが開いている、または入力欄にフォーカスがある場合は
+          // 見送る（入力途中の内容を失わせないため）。アプリのモーダルは
+          // role="dialog" / aria-modal と sb-sheet / sb-pop クラスで、
+          // 編集画面は form 要素で開かれる。
+          function shouldDeferReload() {
+            try {
+              var ae = document.activeElement;
+              if (ae) {
+                var tag = (ae.tagName || "").toUpperCase();
+                if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" ||
+                    ae.isContentEditable) {
+                  return true;
+                }
+              }
+              if (!document.querySelectorAll) return false;
+              var els = document.querySelectorAll(
+                '[role="dialog"], [aria-modal="true"], dialog[open], ' +
+                '.sb-sheet, .sb-sheet-top, .sb-pop, form'
+              );
+              for (var i = 0; i < els.length; i++) {
+                if (isVisible(els[i])) return true;
+              }
+              return false;
+            } catch (e) {
+              return true; // 判定できない場合は安全側に倒す
+            }
+          }
+
+          function handleFetchedBuild(fetched) {
+            if (!fetched) return;
+            if (fetched === ownBuild) {
+              try { sessionStorage.removeItem(ATTEMPT_KEY); } catch (e) {}
+              return;
+            }
+            // 想定外の値では取り直さない。
+            if (!BUILD_RE.test(fetched)) return;
+            // このビルドへの取り直しを既に試みた場合は繰り返さない
+            // （sbv クエリ経由で来た場合と、同一セッションで試行済みの場合）。
+            if (sbvParam === fetched) return;
+            var attempted = null;
+            try { attempted = sessionStorage.getItem(ATTEMPT_KEY); } catch (e) {}
+            if (attempted === fetched) return;
+            // 編集・入力中なら静かに見送る。試行済み記録はせず、
+            // 次の再開時のチェックで改めて判定する。
+            if (shouldDeferReload()) return;
+            try { sessionStorage.setItem(ATTEMPT_KEY, fetched); } catch (e) {}
+            location.replace("./?sbv=" + encodeURIComponent(fetched));
+          }
+
+          var lastCheckAt = 0;
+          var inFlight = false;
+
+          // 公開側の現在のビルド識別子を取得し、自分のものと
+          // 比べる。前回の実行から60秒未満、または取得中の場合は
+          // 走らせない。
+          function runCheck() {
+            var now = Date.now();
+            if (inFlight) return;
+            if (now - lastCheckAt < MIN_INTERVAL_MS) return;
+            lastCheckAt = now;
+            inFlight = true;
+
+            var controller = null;
+            try {
+              if (typeof AbortController !== "undefined") controller = new AbortController();
+            } catch (e) { controller = null; }
+            var timedOut = false;
+            var timer = setTimeout(function () {
+              timedOut = true;
+              try { if (controller) controller.abort(); } catch (e) {}
+            }, TIMEOUT_MS);
+
+            function finish(fetched) {
+              clearTimeout(timer);
+              inFlight = false;
+              if (timedOut) return;
+              try { handleFetchedBuild(fetched); } catch (e) {}
+            }
+
+            var options = {
+              cache: "no-store",
+              credentials: "same-origin",
+              headers: { Range: "bytes=0-65535" }
+            };
+            if (controller) options.signal = controller.signal;
+
+            try {
+              fetch("./", options).then(function (res) {
+                if (!res || (res.status !== 200 && res.status !== 206)) {
+                  finish(null);
+                  return null;
+                }
+                if (res.body && typeof res.body.getReader === "function") {
+                  // Range が効かず全文が返る場合に備え、チャンクを読みながら
+                  // マーカーが見つかるか上限に達したら打ち切る。
+                  var reader = res.body.getReader();
+                  var decoder = (typeof TextDecoder !== "undefined")
+                    ? new TextDecoder("utf-8") : null;
+                  var text = "";
+                  var total = 0;
+                  var pump = function () {
+                    return reader.read().then(function (result) {
+                      if (result.done) {
+                        finish(parseBuild(text));
+                        return null;
+                      }
+                      var chunk = result.value;
+                      total += chunk.byteLength || chunk.length || 0;
+                      text += decoder
+                        ? decoder.decode(chunk, { stream: true })
+                        : String.fromCharCode.apply(null, chunk);
+                      var found = parseBuild(text);
+                      if (found || total >= MAX_BYTES) {
+                        try { reader.cancel(); } catch (e) {}
+                        finish(found);
+                        return null;
+                      }
+                      return pump();
+                    });
+                  };
+                  return pump();
+                }
+                return res.text().then(function (text) {
+                  finish(parseBuild(String(text).slice(0, MAX_BYTES)));
+                });
+              }).catch(function () {
+                // 取得失敗・オフライン・タイムアウト時は何もしない。
+                clearTimeout(timer);
+                inFlight = false;
+              });
+            } catch (e) {
+              clearTimeout(timer);
+              inFlight = false;
+            }
+          }
+
+          // 再開時の再チェック。編集・入力中の見送り、試行済み
+          // フラグによる繰り返し防止等のガードは、起動時と同じく
+          // handleFetchedBuild 側で効く。
+          window.addEventListener("pageshow", function (event) {
+            if (event && event.persisted) runCheck();
+          });
+          document.addEventListener("visibilitychange", function () {
+            if (document.visibilityState === "visible") runCheck();
+          });
+
+          runCheck();
+        } catch (e) {
+          // 例外はすべて握りつぶし、通常通り起動する。
+        }
+      })();
+    </script>
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
     <meta name="color-scheme" content="light dark" />
     <link rel="icon" type="image/png" href="icon-192.png" />
